@@ -159,6 +159,12 @@ dcp agent http://127.0.0.1:8080 this-is-the-password --concurrency 8
   - optional
   - default: `dcp`
   - must match the coordinator run's configured HTTP Basic Auth username
+- `--endpoint-rewrite <from=to>`
+  - optional
+  - repeatable
+  - rewrites S3 endpoint hostnames inside claimed job payloads before the agent connects
+  - only the hostname portion is rewritten; scheme, port, path, and all other fields are preserved
+  - useful when an agent needs a different network path to the same service, for example rewriting `s3.us-east-1.amazonaws.com=s3.dualstack.us-east-1.amazonaws.com`
 
 ### Agent process lifecycle
 

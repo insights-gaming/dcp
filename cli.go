@@ -26,10 +26,11 @@ type coordinatorCLI struct {
 }
 
 type agentCLI struct {
-	Concurrency int
-	AgentID     string
-	AgentUser   string
-	Positionals []string
+	Concurrency     int
+	AgentID         string
+	AgentUser       string
+	EndpointRewrite []hostRewriteRule
+	Positionals     []string
 }
 
 func parseCoordinatorCLI(args []string) (coordinatorCLI, error) {
@@ -123,6 +124,12 @@ func parseAgentCLI(args []string) (agentCLI, error) {
 			cfg.AgentID = value
 		case "--agent-user":
 			cfg.AgentUser = value
+		case "--endpoint-rewrite":
+			rule, err := parseHostRewriteRule(value)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.EndpointRewrite = append(cfg.EndpointRewrite, rule)
 		default:
 			return cfg, fmt.Errorf("unknown agent flag %s", arg)
 		}

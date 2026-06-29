@@ -16,13 +16,14 @@ import (
 )
 
 type agent struct {
-	coordinatorURL string
-	username       string
-	password       string
-	agentID        string
-	concurrency    int
-	httpClient     *http.Client
-	ui             *liveView
+	coordinatorURL  string
+	username        string
+	password        string
+	agentID         string
+	concurrency     int
+	httpClient      *http.Client
+	endpointRewrite []hostRewriteRule
+	ui              *liveView
 
 	mu             sync.Mutex
 	stopClaims     bool
@@ -107,7 +108,8 @@ func runAgent(ctx context.Context, cli agentCLI) (int, error) {
 		httpClient: &http.Client{
 			Timeout: 0,
 		},
-		workers: make([]agentWorkerState, cli.Concurrency),
+		endpointRewrite: cli.EndpointRewrite,
+		workers:         make([]agentWorkerState, cli.Concurrency),
 	}
 	for i := range a.workers {
 		a.workers[i].Status = "idle"
@@ -223,6 +225,11 @@ func (a *agent) processJob(ctx context.Context, workerIndex int, job *jobLease) 
 		leaseDone <- a.manageLease(leaseCtx, leaseCancel, job)
 	}()
 
+	rewrittenJob, err := a.rewriteJobEndpoints(job)
+	if err != nil {
+		return err
+	}
+
 	hooks := &transferHooks{
 		OnSize: func(size int64) {
 			a.startWorkerTransfer(workerIndex, size)
@@ -231,7 +238,7 @@ func (a *agent) processJob(ctx context.Context, workerIndex int, job *jobLease) 
 			a.updateWorkerProgress(workerIndex, bytesRead)
 		},
 	}
-	metrics, failure := transferObject(leaseCtx, job, job.MetadataMode, hooks)
+	metrics, failure := transferObject(leaseCtx, rewrittenJob, rewrittenJob.MetadataMode, hooks)
 	leaseCancel()
 	leaseOutcome := <-leaseDone
 	if leaseOutcome.Err != nil {
@@ -410,6 +417,24 @@ func (a *agent) postJSON(ctx context.Context, path string, payload any) (int, []
 func isCoordinatorUnavailable(err error) bool {
 	var unavailable *coordinatorUnavailableError
 	return errors.As(err, &unavailable)
+}
+
+func (a *agent) rewriteJobEndpoints(job *jobLease) (*jobLease, error) {
+	if len(a.endpointRewrite) == 0 {
+		return job, nil
+	}
+	rewritten := *job
+	source, err := applyEndpointRewrites(rewritten.Source, a.endpointRewrite)
+	if err != nil {
+		return nil, fmt.Errorf("rewrite source endpoint: %w", err)
+	}
+	destination, err := applyEndpointRewrites(rewritten.Destination, a.endpointRewrite)
+	if err != nil {
+		return nil, fmt.Errorf("rewrite destination endpoint: %w", err)
+	}
+	rewritten.Source = source
+	rewritten.Destination = destination
+	return &rewritten, nil
 }
 
 func httpStatusError(operation string, status int, body []byte) error {
