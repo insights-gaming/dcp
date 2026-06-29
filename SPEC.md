@@ -162,7 +162,15 @@ dcp agent http://127.0.0.1:8080 this-is-the-password --concurrency 8
 
 ### Agent process lifecycle
 
-The agent runs until interrupted, until the coordinator becomes permanently unavailable, or until a claim request returns `204 No Content`.
+The agent runs until interrupted, until it encounters a fatal client-side or coordinator `4xx` protocol error, or until it decides there is no more work.
+
+For purposes of deciding that there is no more work in v1, the agent treats the following claim outcomes equivalently:
+
+- `204 No Content`
+- coordinator `5xx` responses
+- failed connections to the coordinator
+
+When any of those conditions is observed, the agent stops claiming new jobs and exits with code `0` only after all already-active local jobs finish processing.
 
 On graceful shutdown, the agent:
 
@@ -607,7 +615,7 @@ Late extensions and late completions for expired attempts must be rejected with 
 For each active slot up to `--concurrency`:
 
 1. claim a job
-2. if the coordinator returns `204 No Content`, stop the slot and allow the agent process to exit once all active slots are idle
+2. if the coordinator returns `204 No Content`, a coordinator `5xx`, or a failed connection while claiming, stop claiming new jobs and allow the agent process to exit once all active slots are idle
 3. begin transfer
 4. renew the lease only when remaining time is less than or equal to the lesser of 60 seconds or 20% of the total lease duration
 5. finish transfer
@@ -631,9 +639,13 @@ The implementation may use multipart upload as required by the client library or
 
 On failure during multipart upload, the agent should clean up the failed upload when practical.
 
-When a claim request receives `204 No Content`, the agent should exit rather than polling indefinitely.
+When a claim request receives `204 No Content`, the agent should stop claiming new jobs and exit once all already-active local jobs finish.
 
-For consecutive coordinator `5xx` responses, the agent should apply exponential backoff starting at 1 second, capping at 60 seconds, with randomized jitter uniformly applied in the range `-50%` to `+50%` of the current backoff delay.
+The agent also treats coordinator `5xx` responses and failed connections during claim as equivalent to `204 No Content` for run-completion purposes in v1.
+
+If coordinator `5xx` responses or failed connections occur during lease renewal or result submission, the agent should stop claiming new jobs, allow already-running local jobs to finish, and exit cleanly after local processing completes even if some results could not be reported back to the coordinator.
+
+Coordinator `4xx` responses are treated as errors in v1 and should be surfaced to the operator, including the response body when available. The exception is `409 Conflict` for lease extension or result submission, which indicates that the attempt is no longer valid rather than a fatal agent error.
 
 ---
 

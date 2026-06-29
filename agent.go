@@ -22,11 +22,56 @@ type agent struct {
 	agentID        string
 	concurrency    int
 	httpClient     *http.Client
+
+	mu             sync.Mutex
+	stopClaims     bool
+	stopReason     string
+	claimedJobs    int
+	completedJobs  int
+	succeededJobs  int
+	failedJobs     int
+	reportedJobs   int
+	unreportedJobs int
+	lostLeaseJobs  int
 }
 
 type leaseOutcome struct {
 	LostLease bool
 	Err       error
+}
+
+type extendOutcome struct {
+	Response    extendResponse
+	LeaseValid  bool
+	StopRenewal bool
+}
+
+type completeOutcome struct {
+	Accepted   bool
+	Unreported bool
+}
+
+type agentSummary struct {
+	ClaimedJobs    int
+	CompletedJobs  int
+	SucceededJobs  int
+	FailedJobs     int
+	ReportedJobs   int
+	UnreportedJobs int
+	LostLeaseJobs  int
+	StopReason     string
+}
+
+type coordinatorUnavailableError struct {
+	Err error
+}
+
+func (e *coordinatorUnavailableError) Error() string {
+	return e.Err.Error()
+}
+
+func (e *coordinatorUnavailableError) Unwrap() error {
+	return e.Err
 }
 
 func runAgent(ctx context.Context, cli agentCLI) (int, error) {
@@ -53,65 +98,97 @@ func runAgent(ctx context.Context, cli agentCLI) (int, error) {
 		},
 	}
 
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	var wg sync.WaitGroup
 	errCh := make(chan error, cli.Concurrency)
 	for i := 0; i < cli.Concurrency; i++ {
 		wg.Add(1)
 		go func(workerIndex int) {
 			defer wg.Done()
-			if err := a.worker(ctx, workerIndex+1); err != nil && !errors.Is(err, context.Canceled) {
+			if err := a.worker(runCtx, workerIndex+1); err != nil && !errors.Is(err, context.Canceled) {
 				errCh <- err
+				cancel()
 			}
 		}(i)
 	}
 
 	wg.Wait()
 	close(errCh)
+
+	var firstErr error
 	for err := range errCh {
-		if err != nil {
-			return 1, err
+		if err != nil && firstErr == nil {
+			firstErr = err
 		}
 	}
+
+	summary := a.summary()
+	if ctx.Err() != nil {
+		printAgentSummary("transfer interrupted", summary)
+		return 1, ctx.Err()
+	}
+	if firstErr != nil {
+		printAgentSummary("transfer failed", summary)
+		return 1, firstErr
+	}
+	printAgentSummary("transfer complete", summary)
 	return 0, nil
 }
 
 func (a *agent) worker(ctx context.Context, workerIndex int) error {
 	for {
+		if a.shouldStopClaims() {
+			return nil
+		}
+
 		job, noWork, err := a.claim(ctx)
 		if err != nil {
-			return err
+			return fmt.Errorf("worker %d claim failed: %w", workerIndex, err)
 		}
 		if noWork {
 			return nil
 		}
+
+		a.recordClaim()
 		if err := a.processJob(ctx, job); err != nil {
-			fmt.Fprintf(os.Stderr, "worker %d job %s error: %v\n", workerIndex, job.JobID, err)
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
+			return fmt.Errorf("worker %d job %s failed: %w", workerIndex, job.JobID, err)
 		}
 	}
 }
 
 func (a *agent) claim(ctx context.Context) (*jobLease, bool, error) {
-	status, body, err := a.postJSONWithRetry(ctx, "/v1/jobs/claim", claimRequest{AgentID: a.agentID}, map[int]bool{
-		http.StatusOK:        true,
-		http.StatusNoContent: true,
-	})
+	status, body, err := a.postJSON(ctx, "/v1/jobs/claim", claimRequest{AgentID: a.agentID})
 	if err != nil {
+		if isCoordinatorUnavailable(err) {
+			a.signalStop(`coordinator connection failed; treating it as no more work`)
+			return nil, true, nil
+		}
 		return nil, false, err
 	}
-	if status == http.StatusNoContent {
+
+	switch {
+	case status == http.StatusOK:
+		var response claimResponse
+		if err := json.Unmarshal(body, &response); err != nil {
+			return nil, false, err
+		}
+		if response.Job == nil {
+			return nil, false, errors.New("coordinator returned empty job response")
+		}
+		return response.Job, false, nil
+	case status == http.StatusNoContent:
+		a.signalStop(`coordinator returned 204 No Content; treating it as transfer complete`)
 		return nil, true, nil
+	case status >= 500:
+		a.signalStop(fmt.Sprintf("coordinator returned %d; treating it as no more work", status))
+		return nil, true, nil
+	case status >= 400:
+		return nil, false, httpStatusError("claim", status, body)
+	default:
+		return nil, false, fmt.Errorf("unexpected claim response %d: %s", status, strings.TrimSpace(string(body)))
 	}
-	var response claimResponse
-	if err := json.Unmarshal(body, &response); err != nil {
-		return nil, false, err
-	}
-	if response.Job == nil {
-		return nil, false, errors.New("coordinator returned empty job response")
-	}
-	return response.Job, false, nil
 }
 
 func (a *agent) processJob(ctx context.Context, job *jobLease) error {
@@ -130,6 +207,7 @@ func (a *agent) processJob(ctx context.Context, job *jobLease) error {
 		return leaseOutcome.Err
 	}
 	if leaseOutcome.LostLease {
+		a.recordLostLease()
 		return nil
 	}
 	if failure != nil && errors.Is(failure.Err, context.Canceled) && ctx.Err() == nil {
@@ -137,13 +215,19 @@ func (a *agent) processJob(ctx context.Context, job *jobLease) error {
 	}
 
 	result := completionFromMetrics(metrics, failure)
-	accepted, err := a.complete(ctx, job, result)
+	outcome, err := a.complete(ctx, job, result)
 	if err != nil {
 		return err
 	}
-	if !accepted {
+	if outcome.Unreported {
+		a.recordCompleted(result, false)
 		return nil
 	}
+	if !outcome.Accepted {
+		a.recordLostLease()
+		return nil
+	}
+	a.recordCompleted(result, true)
 	return nil
 }
 
@@ -171,16 +255,19 @@ func (a *agent) manageLease(ctx context.Context, cancel context.CancelFunc, job 
 		case <-timer.C:
 		}
 
-		response, valid, err := a.extend(ctx, job, expiresAt)
+		outcome, err := a.extend(ctx, job)
 		if err != nil {
 			cancel()
 			return leaseOutcome{Err: err}
 		}
-		if !valid {
+		if outcome.StopRenewal {
+			return leaseOutcome{}
+		}
+		if !outcome.LeaseValid {
 			cancel()
 			return leaseOutcome{LostLease: true}
 		}
-		expiresAt, err = time.Parse(time.RFC3339, response.LeaseExpiresAt)
+		expiresAt, err = time.Parse(time.RFC3339, outcome.Response.LeaseExpiresAt)
 		if err != nil {
 			return leaseOutcome{Err: err}
 		}
@@ -198,71 +285,63 @@ func renewalThreshold(leaseDuration time.Duration) time.Duration {
 	return 60 * time.Second
 }
 
-func (a *agent) extend(ctx context.Context, job *jobLease, currentExpiry time.Time) (extendResponse, bool, error) {
+func (a *agent) extend(ctx context.Context, job *jobLease) (extendOutcome, error) {
 	request := extendRequest{AgentID: a.agentID, JobID: job.JobID, AttemptID: job.AttemptID}
-	backoff := newExpBackoff()
-	for {
-		status, body, err := a.postJSON(ctx, "/v1/jobs/extend", request)
-		if err == nil {
-			switch status {
-			case http.StatusOK:
-				var response extendResponse
-				if err := json.Unmarshal(body, &response); err != nil {
-					return extendResponse{}, false, err
-				}
-				return response, true, nil
-			case http.StatusConflict:
-				return extendResponse{}, false, nil
-			default:
-				return extendResponse{}, false, fmt.Errorf("unexpected extend response %d: %s", status, string(body))
-			}
+	status, body, err := a.postJSON(ctx, "/v1/jobs/extend", request)
+	if err != nil {
+		if isCoordinatorUnavailable(err) {
+			a.signalStop(`coordinator became unavailable during lease renewal; stopping new claims and allowing local jobs to finish`)
+			return extendOutcome{LeaseValid: true, StopRenewal: true}, nil
 		}
+		return extendOutcome{}, err
+	}
 
-		delay := backoff.Next()
-		if time.Now().UTC().Add(delay).After(currentExpiry) {
-			return extendResponse{}, false, nil
+	switch {
+	case status == http.StatusOK:
+		var response extendResponse
+		if err := json.Unmarshal(body, &response); err != nil {
+			return extendOutcome{}, err
 		}
-		if err := sleepWithContext(ctx, jitterDelay(delay)); err != nil {
-			return extendResponse{}, false, err
-		}
+		return extendOutcome{Response: response, LeaseValid: true}, nil
+	case status == http.StatusConflict:
+		return extendOutcome{LeaseValid: false}, nil
+	case status >= 500:
+		a.signalStop(fmt.Sprintf("coordinator returned %d during lease renewal; stopping new claims and allowing local jobs to finish", status))
+		return extendOutcome{LeaseValid: true, StopRenewal: true}, nil
+	case status >= 400:
+		return extendOutcome{}, httpStatusError("extend", status, body)
+	default:
+		return extendOutcome{}, fmt.Errorf("unexpected extend response %d: %s", status, strings.TrimSpace(string(body)))
 	}
 }
 
-func (a *agent) complete(ctx context.Context, job *jobLease, result completionResult) (bool, error) {
-	status, body, err := a.postJSONWithRetry(ctx, "/v1/jobs/complete", completeRequest{
+func (a *agent) complete(ctx context.Context, job *jobLease, result completionResult) (completeOutcome, error) {
+	status, body, err := a.postJSON(ctx, "/v1/jobs/complete", completeRequest{
 		AgentID:   a.agentID,
 		JobID:     job.JobID,
 		AttemptID: job.AttemptID,
 		Result:    result,
-	}, map[int]bool{
-		http.StatusOK:       true,
-		http.StatusConflict: true,
 	})
 	if err != nil {
-		return false, err
+		if isCoordinatorUnavailable(err) {
+			a.signalStop(`coordinator became unavailable during result submission; treating it as transfer complete`)
+			return completeOutcome{Unreported: true}, nil
+		}
+		return completeOutcome{}, err
 	}
-	if status == http.StatusConflict {
-		return false, nil
-	}
-	if len(bytes.TrimSpace(body)) != 0 {
-		return true, nil
-	}
-	return true, nil
-}
 
-func (a *agent) postJSONWithRetry(ctx context.Context, path string, payload any, acceptedStatuses map[int]bool) (int, []byte, error) {
-	backoff := newExpBackoff()
-	for {
-		status, body, err := a.postJSON(ctx, path, payload)
-		if err == nil {
-			if acceptedStatuses[status] {
-				return status, body, nil
-			}
-			return status, body, fmt.Errorf("unexpected response %d: %s", status, string(body))
-		}
-		if err := sleepWithContext(ctx, jitterDelay(backoff.Next())); err != nil {
-			return 0, nil, err
-		}
+	switch {
+	case status == http.StatusOK:
+		return completeOutcome{Accepted: true}, nil
+	case status == http.StatusConflict:
+		return completeOutcome{}, nil
+	case status >= 500:
+		a.signalStop(fmt.Sprintf("coordinator returned %d during result submission; treating it as transfer complete", status))
+		return completeOutcome{Unreported: true}, nil
+	case status >= 400:
+		return completeOutcome{}, httpStatusError("complete", status, body)
+	default:
+		return completeOutcome{}, fmt.Errorf("unexpected complete response %d: %s", status, strings.TrimSpace(string(body)))
 	}
 }
 
@@ -281,7 +360,7 @@ func (a *agent) postJSON(ctx context.Context, path string, payload any) (int, []
 
 	response, err := a.httpClient.Do(request)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, &coordinatorUnavailableError{Err: err}
 	}
 	defer response.Body.Close()
 
@@ -289,34 +368,95 @@ func (a *agent) postJSON(ctx context.Context, path string, payload any) (int, []
 	if err != nil {
 		return 0, nil, err
 	}
-	if response.StatusCode >= 500 {
-		return 0, nil, fmt.Errorf("coordinator returned %d: %s", response.StatusCode, string(body))
-	}
 	return response.StatusCode, body, nil
 }
 
-type expBackoff struct {
-	current time.Duration
+func isCoordinatorUnavailable(err error) bool {
+	var unavailable *coordinatorUnavailableError
+	return errors.As(err, &unavailable)
 }
 
-func newExpBackoff() *expBackoff {
-	return &expBackoff{current: time.Second}
+func httpStatusError(operation string, status int, body []byte) error {
+	text := strings.TrimSpace(string(body))
+	if text == "" {
+		return fmt.Errorf("%s failed with HTTP %d", operation, status)
+	}
+	return fmt.Errorf("%s failed with HTTP %d: %s", operation, status, text)
 }
 
-func (b *expBackoff) Next() time.Duration {
-	delay := b.current
-	if delay < time.Second {
-		delay = time.Second
+func (a *agent) signalStop(reason string) {
+	a.mu.Lock()
+	if a.stopClaims {
+		a.mu.Unlock()
+		return
 	}
-	next := b.current * 2
-	if next > 60*time.Second {
-		next = 60 * time.Second
+	a.stopClaims = true
+	a.stopReason = reason
+	a.mu.Unlock()
+	fmt.Fprintf(os.Stderr, "agent stopping new claims: %s\n", reason)
+}
+
+func (a *agent) shouldStopClaims() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.stopClaims
+}
+
+func (a *agent) recordClaim() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.claimedJobs++
+}
+
+func (a *agent) recordCompleted(result completionResult, reported bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.completedJobs++
+	if result.Status == statusSucceeded {
+		a.succeededJobs++
+	} else {
+		a.failedJobs++
 	}
-	b.current = next
-	if delay > 60*time.Second {
-		delay = 60 * time.Second
+	if reported {
+		a.reportedJobs++
+	} else {
+		a.unreportedJobs++
 	}
-	return delay
+}
+
+func (a *agent) recordLostLease() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.lostLeaseJobs++
+}
+
+func (a *agent) summary() agentSummary {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return agentSummary{
+		ClaimedJobs:    a.claimedJobs,
+		CompletedJobs:  a.completedJobs,
+		SucceededJobs:  a.succeededJobs,
+		FailedJobs:     a.failedJobs,
+		ReportedJobs:   a.reportedJobs,
+		UnreportedJobs: a.unreportedJobs,
+		LostLeaseJobs:  a.lostLeaseJobs,
+		StopReason:     a.stopReason,
+	}
+}
+
+func printAgentSummary(prefix string, summary agentSummary) {
+	fmt.Printf("%s claimed_jobs=%d completed_jobs=%d succeeded_jobs=%d failed_jobs=%d reported_jobs=%d unreported_jobs=%d lost_lease_jobs=%d stop_reason=%q\n",
+		prefix,
+		summary.ClaimedJobs,
+		summary.CompletedJobs,
+		summary.SucceededJobs,
+		summary.FailedJobs,
+		summary.ReportedJobs,
+		summary.UnreportedJobs,
+		summary.LostLeaseJobs,
+		summary.StopReason,
+	)
 }
 
 func jitterDelay(base time.Duration) time.Duration {
