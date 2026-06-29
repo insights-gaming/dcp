@@ -22,6 +22,7 @@ type agent struct {
 	agentID        string
 	concurrency    int
 	httpClient     *http.Client
+	ui             *liveView
 
 	mu             sync.Mutex
 	stopClaims     bool
@@ -33,6 +34,16 @@ type agent struct {
 	reportedJobs   int
 	unreportedJobs int
 	lostLeaseJobs  int
+	workers        []agentWorkerState
+}
+
+type agentWorkerState struct {
+	Status     string
+	InputKey   string
+	JobID      string
+	TotalBytes int64
+	BytesDone  int64
+	StartedAt  time.Time
 }
 
 type leaseOutcome struct {
@@ -96,7 +107,14 @@ func runAgent(ctx context.Context, cli agentCLI) (int, error) {
 		httpClient: &http.Client{
 			Timeout: 0,
 		},
+		workers: make([]agentWorkerState, cli.Concurrency),
 	}
+	for i := range a.workers {
+		a.workers[i].Status = "idle"
+	}
+	a.ui = newLiveView(a.renderDashboard)
+	a.ui.Start()
+	defer a.ui.Stop()
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -140,19 +158,24 @@ func runAgent(ctx context.Context, cli agentCLI) (int, error) {
 func (a *agent) worker(ctx context.Context, workerIndex int) error {
 	for {
 		if a.shouldStopClaims() {
+			a.markWorkerIdle(workerIndex)
 			return nil
 		}
 
 		job, noWork, err := a.claim(ctx)
 		if err != nil {
+			a.markWorkerIdle(workerIndex)
 			return fmt.Errorf("worker %d claim failed: %w", workerIndex, err)
 		}
 		if noWork {
+			a.markWorkerIdle(workerIndex)
 			return nil
 		}
 
 		a.recordClaim()
-		if err := a.processJob(ctx, job); err != nil {
+		a.prepareWorker(workerIndex, job)
+		if err := a.processJob(ctx, workerIndex, job); err != nil {
+			a.markWorkerIdle(workerIndex)
 			return fmt.Errorf("worker %d job %s failed: %w", workerIndex, job.JobID, err)
 		}
 	}
@@ -191,7 +214,7 @@ func (a *agent) claim(ctx context.Context) (*jobLease, bool, error) {
 	}
 }
 
-func (a *agent) processJob(ctx context.Context, job *jobLease) error {
+func (a *agent) processJob(ctx context.Context, workerIndex int, job *jobLease) error {
 	leaseCtx, leaseCancel := context.WithCancel(ctx)
 	defer leaseCancel()
 
@@ -200,7 +223,15 @@ func (a *agent) processJob(ctx context.Context, job *jobLease) error {
 		leaseDone <- a.manageLease(leaseCtx, leaseCancel, job)
 	}()
 
-	metrics, failure := transferObject(leaseCtx, job, job.MetadataMode)
+	hooks := &transferHooks{
+		OnSize: func(size int64) {
+			a.startWorkerTransfer(workerIndex, size)
+		},
+		OnProgress: func(bytesRead int64) {
+			a.updateWorkerProgress(workerIndex, bytesRead)
+		},
+	}
+	metrics, failure := transferObject(leaseCtx, job, job.MetadataMode, hooks)
 	leaseCancel()
 	leaseOutcome := <-leaseDone
 	if leaseOutcome.Err != nil {
@@ -208,9 +239,11 @@ func (a *agent) processJob(ctx context.Context, job *jobLease) error {
 	}
 	if leaseOutcome.LostLease {
 		a.recordLostLease()
+		a.markWorkerIdle(workerIndex)
 		return nil
 	}
 	if failure != nil && errors.Is(failure.Err, context.Canceled) && ctx.Err() == nil {
+		a.markWorkerIdle(workerIndex)
 		return nil
 	}
 
@@ -221,13 +254,16 @@ func (a *agent) processJob(ctx context.Context, job *jobLease) error {
 	}
 	if outcome.Unreported {
 		a.recordCompleted(result, false)
+		a.markWorkerIdle(workerIndex)
 		return nil
 	}
 	if !outcome.Accepted {
 		a.recordLostLease()
+		a.markWorkerIdle(workerIndex)
 		return nil
 	}
 	a.recordCompleted(result, true)
+	a.markWorkerIdle(workerIndex)
 	return nil
 }
 
@@ -393,7 +429,9 @@ func (a *agent) signalStop(reason string) {
 	a.stopClaims = true
 	a.stopReason = reason
 	a.mu.Unlock()
-	fmt.Fprintf(os.Stderr, "agent stopping new claims: %s\n", reason)
+	if !a.ui.enabled {
+		fmt.Fprintf(os.Stderr, "agent stopping new claims: %s\n", reason)
+	}
 }
 
 func (a *agent) shouldStopClaims() bool {
@@ -430,6 +468,52 @@ func (a *agent) recordLostLease() {
 	a.lostLeaseJobs++
 }
 
+func (a *agent) prepareWorker(workerIndex int, job *jobLease) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	worker := &a.workers[workerIndex-1]
+	worker.Status = "preparing"
+	worker.JobID = job.JobID
+	worker.InputKey = job.InputKey
+	worker.TotalBytes = 0
+	worker.BytesDone = 0
+	worker.StartedAt = time.Now()
+}
+
+func (a *agent) startWorkerTransfer(workerIndex int, totalBytes int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	worker := &a.workers[workerIndex-1]
+	worker.Status = "running"
+	worker.TotalBytes = totalBytes
+	if worker.StartedAt.IsZero() {
+		worker.StartedAt = time.Now()
+	}
+}
+
+func (a *agent) updateWorkerProgress(workerIndex int, bytesDone int64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	worker := &a.workers[workerIndex-1]
+	worker.Status = "running"
+	worker.BytesDone = bytesDone
+	if worker.StartedAt.IsZero() {
+		worker.StartedAt = time.Now()
+	}
+}
+
+func (a *agent) markWorkerIdle(workerIndex int) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	worker := &a.workers[workerIndex-1]
+	worker.Status = "idle"
+	worker.JobID = ""
+	worker.InputKey = ""
+	worker.TotalBytes = 0
+	worker.BytesDone = 0
+	worker.StartedAt = time.Time{}
+}
+
 func (a *agent) summary() agentSummary {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -442,6 +526,78 @@ func (a *agent) summary() agentSummary {
 		UnreportedJobs: a.unreportedJobs,
 		LostLeaseJobs:  a.lostLeaseJobs,
 		StopReason:     a.stopReason,
+	}
+}
+
+func (a *agent) renderDashboard(width, height int) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	var builder strings.Builder
+	builder.WriteString(ellipsizeRight(fmt.Sprintf("dcp agent  coordinator=%s  agent_id=%s  user=%s", a.coordinatorURL, a.agentID, a.username), width))
+	builder.WriteString("\n")
+
+	combinedSpeed := 0.0
+	runningWorkers := 0
+	for _, worker := range a.workers {
+		if worker.Status != "running" {
+			continue
+		}
+		elapsed := time.Since(worker.StartedAt).Seconds()
+		if elapsed <= 0 {
+			continue
+		}
+		combinedSpeed += float64(worker.BytesDone) / elapsed
+		runningWorkers++
+	}
+	statsLine := fmt.Sprintf("running=%d  succeeded=%d  failed=%d  combined_speed=%s  claimed=%d  completed=%d", runningWorkers, a.succeededJobs, a.failedJobs, formatRate(combinedSpeed), a.claimedJobs, a.completedJobs)
+	builder.WriteString(ellipsizeRight(statsLine, width))
+	builder.WriteString("\n")
+	if a.stopReason != "" {
+		builder.WriteString(ellipsizeRight("stop="+fmt.Sprintf("%q", a.stopReason), width))
+		builder.WriteString("\n")
+	} else {
+		builder.WriteString("\n")
+	}
+
+	availableRows := maxInt(height-3, 1)
+	visibleWorkers := minInt(len(a.workers), availableRows)
+	for i := 0; i < visibleWorkers; i++ {
+		builder.WriteString(renderAgentWorkerLine(width, i+1, a.workers[i]))
+		if i < visibleWorkers-1 {
+			builder.WriteString("\n")
+		}
+	}
+	return builder.String()
+}
+
+func renderAgentWorkerLine(width, index int, worker agentWorkerState) string {
+	label := fmt.Sprintf("thread %02d", index)
+	switch worker.Status {
+	case "running":
+		elapsed := time.Since(worker.StartedAt).Seconds()
+		speed := 0.0
+		if elapsed > 0 {
+			speed = float64(worker.BytesDone) / elapsed
+		}
+		remaining := time.Duration(0)
+		if speed > 0 && worker.TotalBytes > worker.BytesDone {
+			remainingSeconds := float64(worker.TotalBytes-worker.BytesDone) / speed
+			remaining = time.Duration(remainingSeconds * float64(time.Second))
+		}
+		progress := clampProgress(worker.BytesDone, worker.TotalBytes)
+		meta := fmt.Sprintf("%s/%s %s ETA %s", formatBytes(worker.BytesDone), formatBytes(worker.TotalBytes), formatRate(speed), formatETA(remaining))
+		key := ellipsizeRight(worker.InputKey, maxInt(width/3, 12))
+		barWidth := clampInt(width-len(label)-len(meta)-len(key)-6, 10, 40)
+		line := fmt.Sprintf("%s %s %s %s", label, renderProgressBar(barWidth, progress), meta, key)
+		return ellipsizeRight(line, width)
+	case "preparing":
+		key := ellipsizeRight(worker.InputKey, maxInt(width/2, 12))
+		barWidth := clampInt(width-len(label)-len(key)-12, 10, 40)
+		return ellipsizeRight(fmt.Sprintf("%s %s preparing %s", label, renderProgressBar(barWidth, 0), key), width)
+	default:
+		barWidth := clampInt(width-len(label)-6, 10, 40)
+		return ellipsizeRight(fmt.Sprintf("%s %s idle", label, renderProgressBar(barWidth, 0)), width)
 	}
 }
 

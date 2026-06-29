@@ -41,7 +41,12 @@ type transferMetrics struct {
 	PctUploading       float64
 }
 
-func transferObject(ctx context.Context, job *jobLease, mode metadataMode) (transferMetrics, *transferFailure) {
+type transferHooks struct {
+	OnSize     func(size int64)
+	OnProgress func(bytesRead int64)
+}
+
+func transferObject(ctx context.Context, job *jobLease, mode metadataMode, hooks *transferHooks) (transferMetrics, *transferFailure) {
 	startedAt := time.Now()
 	sourceClient, err := newMinioClient(job.Source)
 	if err != nil {
@@ -56,6 +61,9 @@ func transferObject(ctx context.Context, job *jobLease, mode metadataMode) (tran
 	if err != nil {
 		return transferMetrics{}, classifyS3Error("source", err, transferMetrics{})
 	}
+	if hooks != nil && hooks.OnSize != nil {
+		hooks.OnSize(sourceInfo.Size)
+	}
 
 	reader, err := sourceClient.GetObject(ctx, job.Source.Bucket, job.SourceKey, minio.GetObjectOptions{})
 	if err != nil {
@@ -64,6 +72,9 @@ func transferObject(ctx context.Context, job *jobLease, mode metadataMode) (tran
 	defer reader.Close()
 
 	instrumented := &timedReader{reader: reader}
+	if hooks != nil {
+		instrumented.onProgress = hooks.OnProgress
+	}
 	putOptions := buildPutObjectOptions(mode, sourceInfo)
 
 	uploadStarted := time.Now()
@@ -192,6 +203,7 @@ type timedReader struct {
 	reader       io.Reader
 	bytesRead    int64
 	readDuration time.Duration
+	onProgress   func(bytesRead int64)
 }
 
 func (r *timedReader) Read(p []byte) (int, error) {
@@ -199,6 +211,9 @@ func (r *timedReader) Read(p []byte) (int, error) {
 	n, err := r.reader.Read(p)
 	r.readDuration += time.Since(started)
 	r.bytesRead += int64(n)
+	if n > 0 && r.onProgress != nil {
+		r.onProgress(r.bytesRead)
+	}
 	return n, err
 }
 
